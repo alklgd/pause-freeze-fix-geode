@@ -1,0 +1,44 @@
+{
+	"geode": "6.1.0",
+	"gd": {
+		"ios": "2.2091"
+	},
+	"version": "1.0.0",
+	"id": "alklgd.pause-freeze-fix",
+	"name": "Pause Freeze Fix (iOS)",
+	"developers": [
+		"alklgd"
+	],
+	"description": "Prevents Geometry Dash 2.2091 on iOS from randomly freezing or becoming unresponsive when opening the pause menu.",
+	"tags": [
+		"bugfix",
+		"gameplay",
+		"offline"
+	],
+	"settings": {
+		"enabled": {
+			"name": "Enable Pause Freeze Fix",
+			"type": "bool",
+			"default": true,
+			"description": "Master switch for all pause-menu freeze protections and automatic recovery."
+		},
+		"defer-pause-on-death": {
+			"name": "Defer Pause During Death Respawn",
+			"type": "bool",
+			"default": true,
+			"description": "When pausing right after dying (during the respawn delay), wait for the level reset to finish and then open the pause menu cleanly instead of racing with the reset."
+		},
+		"auto-recover-softlock": {
+			"name": "Auto-Recover Invisible Pause Softlock",
+			"type": "bool",
+			"default": true,
+			"description": "If the game marks itself paused without a PauseLayer in the scene, automatically resume so the level never locks up."
+		},
+		"debug-log": {
+			"name": "Debug Logging",
+			"type": "bool",
+			"default": false,
+			"description": "Log to Geode's console whenever a pause freeze or unsafe state is prevented or recovered."
+		}
+	}
+}
