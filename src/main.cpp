@@ -1,6 +1,7 @@
 #include <Geode/Geode.hpp>
 #include <Geode/modify/PlayLayer.hpp>
 #include <Geode/modify/PauseLayer.hpp>
+#include <chrono>
 
 using namespace geode::prelude;
 
@@ -42,7 +43,12 @@ PauseLayer* findPauseRecursive(CCNode* node, int depth) {
 	return nullptr;
 }
 
-PauseLayer* findPauseLayerInScene() {
+PauseLayer* findPauseLayerFor(PlayLayer* pl = nullptr) {
+	if (pl) {
+		if (auto* parent = pl->getParent()) {
+			if (auto* found = findPauseRecursive(parent, 0)) return found;
+		}
+	}
 	auto* director = CCDirector::get();
 	if (!director) return nullptr;
 	auto* scene = director->getRunningScene();
@@ -112,17 +118,35 @@ struct ScopedBoolFlag {
 } // namespace
 
 // All hooked iOS 2.2091 functions verified >= 80 bytes before next iOS symbol:
-//   PlayLayer::pauseGame   0x14c3d0 (gap 328B)
-//   PlayLayer::resume      0x14c65c (gap 376B)
-//   PlayLayer::resetLevel  0x14b4f4 (gap 2984B)
-//   PlayLayer::onExit      0x14c844 (gap 80B)
+//   PlayLayer::pauseGame     0x14c3d0 (gap 328B)
+//   PlayLayer::resume        0x14c65c (gap 376B)
+//   PlayLayer::resetLevel    0x14b4f4 (gap 2984B)
+//   PlayLayer::destroyPlayer 0x147a28 (gap 2768B)
+//   PlayLayer::onExit        0x14c844 (gap 80B)
 class $modify(PauseFixPlayLayer, PlayLayer) {
 	struct Fields {
 		bool m_inPauseGame = false;
-		bool m_exiting = false;
+		bool m_inOnExit = false;
+		bool m_sawDeathReset = false;
+		std::chrono::steady_clock::time_point m_deathResetTime{};
 		bool m_pendingPause = false;
 		bool m_pendingPauseUnfocused = false;
 	};
+
+	bool isWithinDeathResetWindow() {
+		auto* f = m_fields.self();
+		if (!f->m_sawDeathReset || !this->m_inResetDelay) {
+			f->m_sawDeathReset = false;
+			return false;
+		}
+		auto elapsed = std::chrono::steady_clock::now() - f->m_deathResetTime;
+		if (elapsed > std::chrono::milliseconds(2000)) {
+			// Fail-open safety timeout so death deferral can never get stuck
+			f->m_sawDeathReset = false;
+			return false;
+		}
+		return true;
+	}
 
 	void pauseGame(bool unfocused) {
 		if (!isEnabled()) {
@@ -138,19 +162,20 @@ class $modify(PauseFixPlayLayer, PlayLayer) {
 			return;
 		}
 
-		// 2. Block pausing during unsafe lifecycle states (exiting, detached, transition, loading)
+		// 2. Block pausing only during genuinely unsafe lifecycle states (actively exiting, detached, or mid-transition).
+		//    NOTE: Do NOT check GJBaseGameLayer::m_loadingLayer != nullptr — GD 2.2 never clears m_loadingLayer
+		//    after level load completes, so checking it permanently blocks opening the pause menu.
 		auto* director = CCDirector::get();
 		auto* scene = director ? director->getRunningScene() : nullptr;
-		if (f->m_exiting || !this->isRunning() || !scene ||
-		    typeinfo_cast<CCTransitionScene*>(scene) != nullptr ||
-		    this->m_loadingLayer != nullptr) {
-			debugLog("[PauseFreezeFix] Blocked pauseGame during unsafe lifecycle state (exiting={}, running={}, loading={}).",
-				f->m_exiting, this->isRunning(), this->m_loadingLayer != nullptr);
+		if (f->m_inOnExit || !this->isRunning() || !scene ||
+		    typeinfo_cast<CCTransitionScene*>(scene) != nullptr) {
+			debugLog("[PauseFreezeFix] Blocked pauseGame during unsafe lifecycle state (inOnExit={}, running={}, hasScene={}).",
+				f->m_inOnExit, this->isRunning(), scene != nullptr);
 			return;
 		}
 
 		// 3. Check for existing PauseLayer / desynced m_isPaused
-		if (auto* existingPause = findPauseLayerInScene()) {
+		if (auto* existingPause = findPauseLayerFor(this)) {
 			debugLog("[PauseFreezeFix] PauseLayer already present; skipping duplicate pauseGame.");
 			this->m_isPaused = true;
 			ensurePauseLayerResponsive(existingPause);
@@ -158,14 +183,14 @@ class $modify(PauseFixPlayLayer, PlayLayer) {
 		}
 
 		if (this->m_isPaused) {
-			// m_isPaused was stuck true with no PauseLayer in the scene!
+			// m_isPaused was stuck true with no PauseLayer in the scene
 			debugLog("[PauseFreezeFix] Cleared stale m_isPaused=true (no PauseLayer found) before pausing.");
 			this->m_isPaused = false;
 		}
 
 		// 4. GD 2.209 / 2.2091 death-to-pause freeze fix:
-		//    If pausing right after dying while m_inResetDelay is active, defer until resetLevel() completes.
-		if (shouldDeferOnDeath() && this->m_inResetDelay) {
+		//    Only defer if we just saw destroyPlayer enter m_inResetDelay within the last 2s (fail-open).
+		if (shouldDeferOnDeath() && isWithinDeathResetWindow()) {
 			debugLog("[PauseFreezeFix] Deferred pauseGame({}) during death reset delay.", unfocused);
 			f->m_pendingPause = true;
 			f->m_pendingPauseUnfocused = unfocused;
@@ -177,39 +202,48 @@ class $modify(PauseFixPlayLayer, PlayLayer) {
 			PlayLayer::pauseGame(unfocused);
 		}
 
-		// 5. Immediate post-pause integrity check
+		// 5. Immediate responsiveness check (never auto-resume synchronously so other mods' hooks can finish)
 		ensureDirectorAndTouchesActive();
-		if (this->m_isPaused) {
-			if (auto* pause = findPauseLayerInScene()) {
-				ensurePauseLayerResponsive(pause);
-			}
-			else if (shouldAutoRecover()) {
-				recoverFromInvisiblePause(this);
-				return;
-			}
+		if (auto* pause = findPauseLayerFor(this)) {
+			ensurePauseLayerResponsive(pause);
 		}
 
-		// 6. Next-frame integrity check (catches other mods or callbacks removing/hiding PauseLayer on the next tick)
+		// 6. Deferred integrity check (2 ticks later so all hooks/transitions settle before checking for softlock)
 		PlayLayer* rawSelf = this;
 		Loader::get()->queueInMainThread([rawSelf]() {
-			if (!isEnabled()) return;
-			auto* pl = PlayLayer::get();
-			if (!pl || pl != rawSelf || !pl->isRunning()) return;
-			auto* selfMod = static_cast<PauseFixPlayLayer*>(pl);
-			if (selfMod->m_fields->m_exiting) return;
+			Loader::get()->queueInMainThread([rawSelf]() {
+				if (!isEnabled()) return;
+				auto* pl = PlayLayer::get();
+				if (!pl || pl != rawSelf || !pl->isRunning()) return;
+				auto* selfMod = static_cast<PauseFixPlayLayer*>(pl);
+				if (selfMod->m_fields->m_inOnExit) return;
 
-			if (pl->m_isPaused) {
-				if (auto* pause = findPauseLayerInScene()) {
-					ensurePauseLayerResponsive(pause);
+				if (pl->m_isPaused) {
+					if (auto* pause = findPauseLayerFor(pl)) {
+						ensurePauseLayerResponsive(pause);
+					}
+					else if (shouldAutoRecover()) {
+						recoverFromInvisiblePause(pl);
+					}
 				}
-				else if (shouldAutoRecover()) {
-					recoverFromInvisiblePause(pl);
-				}
-			}
+			});
 		});
 	}
 
+	void destroyPlayer(PlayerObject* player, GameObject* object) {
+		PlayLayer::destroyPlayer(player, object);
+		if (!isEnabled()) return;
+
+		if (this->m_inResetDelay) {
+			auto* f = m_fields.self();
+			f->m_sawDeathReset = true;
+			f->m_deathResetTime = std::chrono::steady_clock::now();
+		}
+	}
+
 	void resume() {
+		auto* f = m_fields.self();
+		f->m_sawDeathReset = false;
 		PlayLayer::resume();
 		if (isEnabled()) {
 			ensureDirectorAndTouchesActive();
@@ -218,9 +252,10 @@ class $modify(PauseFixPlayLayer, PlayLayer) {
 
 	void resetLevel() {
 		auto* f = m_fields.self();
+		f->m_sawDeathReset = false;
 
 		// If m_isPaused was stuck true with no PauseLayer, clear it before resetting
-		if (isEnabled() && shouldAutoRecover() && this->m_isPaused && !findPauseLayerInScene()) {
+		if (isEnabled() && shouldAutoRecover() && this->m_isPaused && !findPauseLayerFor(this)) {
 			debugLog("[PauseFreezeFix] Cleared stuck m_isPaused=true before resetLevel().");
 			this->m_isPaused = false;
 		}
@@ -241,7 +276,7 @@ class $modify(PauseFixPlayLayer, PlayLayer) {
 				auto* pl = PlayLayer::get();
 				if (!pl || pl != rawSelf || !pl->isRunning()) return;
 				auto* selfMod = static_cast<PauseFixPlayLayer*>(pl);
-				if (selfMod->m_fields->m_exiting) return;
+				if (selfMod->m_fields->m_inOnExit) return;
 				if (!pl->m_isPaused && !pl->m_inResetDelay && !pl->m_hasCompletedLevel) {
 					debugLog("[PauseFreezeFix] Executing deferred pauseGame({}) after resetLevel.", unfocused);
 					pl->pauseGame(unfocused);
@@ -252,7 +287,8 @@ class $modify(PauseFixPlayLayer, PlayLayer) {
 
 	void onExit() {
 		auto* f = m_fields.self();
-		f->m_exiting = true;
+		ScopedBoolFlag exitGuard(f->m_inOnExit);
+		f->m_sawDeathReset = false;
 		f->m_pendingPause = false;
 		PlayLayer::onExit();
 	}
@@ -280,7 +316,7 @@ class $modify(PauseFixPauseLayer, PauseLayer) {
 			if (!isEnabled() || !shouldAutoRecover()) return;
 			auto* pl = PlayLayer::get();
 			if (!pl || !pl->isRunning()) return;
-			if (pl->m_isPaused && !findPauseLayerInScene()) {
+			if (pl->m_isPaused && !findPauseLayerFor(pl)) {
 				recoverFromInvisiblePause(pl);
 			}
 		});
